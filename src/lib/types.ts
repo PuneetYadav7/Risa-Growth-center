@@ -11,14 +11,14 @@ export interface Rec<T extends Row = Row> {
 export type SourceTable =
   | 'event' | 'targets' | 'brands' | 'contacts' | 'campaigns' | 'interactions'
   | 'qualification' | 'opportunities' | 'opportunity_history' | 'activations';
-export type AppTable = 'tasks' | 'payments' | 'campaign_meta' | 'settings';
+export type AppTable = 'tasks' | 'payments' | 'campaign_meta' | 'settings' | 'activity';
 export type TableName = SourceTable | AppTable;
 
 export const SOURCE_TABLES: SourceTable[] = [
   'event', 'targets', 'brands', 'contacts', 'campaigns', 'interactions',
   'qualification', 'opportunities', 'opportunity_history', 'activations',
 ];
-export const APP_TABLES: AppTable[] = ['tasks', 'payments', 'campaign_meta', 'settings'];
+export const APP_TABLES: AppTable[] = ['tasks', 'payments', 'campaign_meta', 'settings', 'activity'];
 
 export type Tables = Record<TableName, Rec[]>;
 
@@ -39,6 +39,7 @@ export interface Task {
   source: 'manual' | 'ai' | 'simulated';
   created_at: string;
   reason?: string;
+  chat_ref?: string;              // id of the copilot message that drafted this task
 }
 
 export interface Payment {
@@ -56,7 +57,24 @@ export interface CampaignMeta {
   budget_inr: number;
   spend_inr: number;
   notes?: string;
-  simulated: boolean;            // true = value is a simulated assumption, not source data
+  simulated: boolean;            // true = budget or spend is still a simulated assumption, not source data
+  budget_simulated?: boolean;
+  spend_simulated?: boolean;
+  // Execution fields the team can change. They sit here so the source campaign rows stay untouched.
+  owner_id?: string;
+  owner_name?: string;
+  end_date?: string;             // YYYY-MM-DD campaign deadline
+  bet_id?: string;               // which 2026 bet this campaign executes
+}
+
+export interface Activity {
+  activity_id: string;
+  at: string;
+  who: string;
+  campaign_id?: string | null;
+  area: string;
+  label: string;
+  changes: { field: string; from: unknown; to: unknown }[];
 }
 
 export interface Settings {

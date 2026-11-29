@@ -19,7 +19,9 @@ async function callModel(body: any): Promise<any> {
   const key = getUserKey();
   if (key && (!r || r.status === 404 || r.status === 503 || r.status === 405)) {
     const model = 'gemini-3.8-flash';
-    const g = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) });
+    let g: Response;
+    try { g = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) }); }
+    catch { throw new Error('Could not reach the AI service. Check your connection and retry.'); }
     if (g.ok) return { ...(await g.json()), _model: model };
     const ge = await g.json().catch(() => ({}));
     throw new Error(ge?.error?.message || `Gemini error ${g.status}`);
@@ -37,7 +39,7 @@ export async function runTurn(history: GeminiContent[], userText: string, getCtx
   let model: string | undefined;
   for (let step = 0; step < 8; step++) {
     const ctx = getCtx();
-    const resp = await callModel({ systemInstruction: { parts: [{ text: systemPrompt(ctx.asOf) }] }, contents, tools: [{ functionDeclarations: TOOL_DECLARATIONS }], generationConfig: { temperature: 0.2 } });
+    const resp = await callModel({ systemInstruction: { parts: [{ text: systemPrompt(ctx.asOf, ctx.pageContext) }] }, contents, tools: [{ functionDeclarations: TOOL_DECLARATIONS }], generationConfig: { temperature: 0.2 } });
     model = resp._model || model;
     const cand = resp?.candidates?.[0];
     const parts: GeminiPart[] = cand?.content?.parts || [];

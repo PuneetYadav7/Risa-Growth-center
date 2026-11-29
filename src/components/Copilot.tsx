@@ -1,24 +1,47 @@
 import { useEffect, useRef, useState } from 'react';
-import { runTurn, GeminiContent, ToolTrace, getUserKey, setUserKey } from '../lib/gemini';
-import { PendingAction, SUGGESTED_QUESTIONS, ToolCtx } from '../lib/copilot';
-import { Rec, Tables } from '../lib/types';
+import { AlertTriangle, Check, ChevronRight, RotateCw, Send, Settings as SettingsIcon, Sparkles, Trash2, X } from 'lucide-react';
+import { runTurn, GeminiContent, ToolTrace } from '../lib/gemini';
+import { PendingAction, ToolCtx } from '../lib/copilot';
+import { Rec, Tables, Task } from '../lib/types';
 import { createTask, upsertCampaignMeta, changeStage } from '../lib/actions';
+import { buildModel, ownerList } from '../lib/analytics';
+import { Button, Field, ErrorNote, STAGE_LABEL, cap, fmtDate } from './ui';
+import { fmtINR } from './charts';
 
-interface Msg { role: 'user' | 'bot'; text: string; traces?: ToolTrace[]; actions?: { a: PendingAction; state: 'open' | 'confirmed' | 'dismissed'; note?: string }[]; model?: string; error?: boolean }
+type ActionState = { a: PendingAction; state: 'open' | 'saving' | 'confirmed' | 'dismissed'; editing?: boolean; note?: string; error?: string; taskId?: string };
+interface Msg { id: string; role: 'user' | 'bot'; text: string; traces?: ToolTrace[]; actions?: ActionState[]; model?: string; error?: boolean; retry?: string }
+
+/** Which tables and fields each tool reads, shown as the evidence behind an answer. */
+const EVIDENCE: Record<string, string> = {
+  describe_data: 'Dataset description: coverage and known gaps',
+  get_overview: 'interactions, qualification, opportunities, opportunity_history, targets, payments, campaign_meta, settings',
+  get_campaigns: 'campaigns, interactions, qualification, opportunity_history (stage, values), campaign_meta (budget, spend, status, notes), tasks',
+  compare_segments: 'interactions, qualification, opportunity_history, brands (industry, owner), campaigns (channel)',
+  get_trend: 'Weekly snapshots of interactions, qualification, opportunity_history, targets',
+  compare_dates: 'Two snapshots of interactions, qualification, opportunity_history, targets',
+  list_opportunities: 'opportunities, opportunity_history (stage, values, effective_at)',
+  get_brand: 'brands, contacts, interactions, qualification, opportunity_history',
+  get_forecast: 'opportunity_history: open deals and historical stage win rates',
+  list_tasks: 'tasks (title, owner_name, due_date, status, campaign_id)',
+  get_plan: 'Strategy plan inputs, bets, thresholds, saved scenario and entered bet signals',
+  calculate: 'Arithmetic on figures returned by other tools',
+};
 
 // Minimal, safe markdown: escape everything first, then add a few tags.
-function md(src: string) {
+export function md(src: string) {
   const esc = src.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   const inline = (s: string) => s.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/(^|[^*])\*(?!\s)(.+?)\*(?!\*)/g, '$1<i>$2</i>').replace(/`([^`]+)`/g, '<code>$1</code>');
+  const gap = /^\s*(?:[-*•]\s+)?(?:\*\*)?data gap(?:\*\*)?\s*:/i;
   const lines = esc.split('\n'); const out: string[] = []; let i = 0;
   while (i < lines.length) {
     const l = lines[i];
+    if (gap.test(l)) { out.push(`<div class="gap"><b>Data gap:</b> ${inline(l.replace(gap, '').replace(/^\*\*/, '').trim())}</div>`); i++; continue; }
     if (/^\s*\|.*\|\s*$/.test(l)) {
       const rows: string[][] = [];
       while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) { if (!/^\s*\|[\s:|-]+\|\s*$/.test(lines[i])) rows.push(lines[i].trim().slice(1, -1).split('|').map(c => inline(c.trim()))); i++; }
-      out.push('<table>' + rows.map((r, ri) => `<tr>${r.map(c => ri === 0 ? `<th>${c}</th>` : `<td>${c}</td>`).join('')}</tr>`).join('') + '</table>'); continue;
+      out.push('<div class="md-table"><table>' + rows.map((r, ri) => `<tr>${r.map(c => ri === 0 ? `<th>${c}</th>` : `<td>${c}</td>`).join('')}</tr>`).join('') + '</table></div>'); continue;
     }
-    if (/^\s*[-*•]\s+/.test(l)) { const items: string[] = []; while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) { items.push(`<li>${inline(lines[i].replace(/^\s*[-*•]\s+/, ''))}</li>`); i++; } out.push(`<ul>${items.join('')}</ul>`); continue; }
+    if (/^\s*[-*•]\s+/.test(l)) { const items: string[] = []; while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i]) && !gap.test(lines[i])) { items.push(`<li>${inline(lines[i].replace(/^\s*[-*•]\s+/, ''))}</li>`); i++; } out.push(`<ul>${items.join('')}</ul>`); continue; }
     if (/^\s*\d+\.\s+/.test(l)) { const items: string[] = []; while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) { items.push(`<li>${inline(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`); i++; } out.push(`<ol>${items.join('')}</ol>`); continue; }
     if (/^#{1,4}\s/.test(l)) { out.push(`<p><b>${inline(l.replace(/^#{1,4}\s/, ''))}</b></p>`); i++; continue; }
     if (l.trim()) out.push(`<p>${inline(l)}</p>`);
@@ -27,86 +50,158 @@ function md(src: string) {
   return out.join('');
 }
 
-function describe(a: PendingAction) {
-  if (a.kind === 'create_task') return <><b>Create task:</b> {a.draft.title}<div className="note">{[a.draft.owner_name, a.draft.due_date && `due ${a.draft.due_date}`, a.draft.priority && `${a.draft.priority} priority`, a.draft.campaign_id].filter(Boolean).join(' · ')}</div></>;
-  if (a.kind === 'update_campaign') return <><b>Update campaign:</b> {a.campaign_name} → {Object.entries(a.patch).map(([k, v]) => `${k}: ${v}`).join(', ')}</>;
-  return <><b>Change stage:</b> {a.opportunity_name}: {a.from_stage} → {a.stage}</>;
+let seq = 0;
+const newId = () => `msg-${Date.now().toString(36)}-${++seq}`;
+
+export interface CopilotProps {
+  tables: Tables; asOf: string; mutate: (recs: Rec[], removed?: string[], msg?: string) => Promise<void>;
+  open: boolean; onClose: () => void; onSettings: () => void;
+  queued: string | null; clearQueued: () => void;
+  pageName: string; pageContext: string; suggestions: string[];
+  openTask: (id: string) => void; focusMessage: string | null; clearFocusMessage: () => void; onMessageIds: (ids: string[]) => void;
 }
 
-export function Copilot({ tables, asOf, mutate, queued, clearQueued, onClose }: { tables: Tables; asOf: string; mutate: (recs: Rec[], removed?: string[], msg?: string) => Promise<void>; queued: string | null; clearQueued: () => void; onClose: () => void }) {
+export function Copilot(p: CopilotProps) {
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [live, setLive] = useState<ToolTrace[]>([]);
-  const [showKey, setShowKey] = useState(false);
-  const [key, setKey] = useState(getUserKey());
   const history = useRef<GeminiContent[]>([]);
   const notes = useRef<string[]>([]);
-  const ctxRef = useRef<ToolCtx>({ tables, asOf });
-  ctxRef.current = { tables, asOf };
+  const generation = useRef(0);
+  const sending = useRef(false);
+  const ctxRef = useRef<ToolCtx>({ tables: p.tables, asOf: p.asOf, pageContext: p.pageContext });
+  ctxRef.current = { tables: p.tables, asOf: p.asOf, pageContext: p.pageContext };
   const bodyRef = useRef<HTMLDivElement>(null);
-  useEffect(() => { bodyRef.current?.scrollTo(0, bodyRef.current.scrollHeight); }, [msgs, live]);
-  useEffect(() => { if (queued && !busy) { send(queued); clearQueued(); } }, [queued]); // eslint-disable-line
+  const { queued, clearQueued, focusMessage, clearFocusMessage, onMessageIds, open } = p;
 
-  async function send(text: string) {
-    const q = text.trim(); if (!q || busy) return;
+  useEffect(() => { bodyRef.current?.scrollTo(0, bodyRef.current.scrollHeight); }, [msgs.length, live, busy]);
+  // A question asked from a page waits until the current reply has finished.
+  useEffect(() => { if (queued && !busy) { clearQueued(); send(queued); } }, [queued, busy]); // eslint-disable-line
+  useEffect(() => { onMessageIds(msgs.map(m => m.id)); }, [msgs.length]); // eslint-disable-line
+  useEffect(() => { if (focusMessage && open) { document.getElementById(focusMessage)?.scrollIntoView({ block: 'center' }); clearFocusMessage(); } }, [focusMessage, open]); // eslint-disable-line
+
+  async function send(text: string, retry = false) {
+    const q = text.trim(); if (!q || sending.current) return;
+    sending.current = true;
+    const gen = generation.current;
     setInput(''); setBusy(true); setLive([]);
-    setMsgs(m => [...m, { role: 'user', text: q }]);
-    const prefix = notes.current.length ? `(Context since your last answer: ${notes.current.join(' ')})\n\n` : '';
-    notes.current = [];
+    setMsgs(m => (retry ? m.filter(x => !x.error) : [...m, { id: newId(), role: 'user', text: q }]));
+    const pendingNotes = notes.current; notes.current = [];
+    const prefix = pendingNotes.length ? `(Context since your last answer: ${pendingNotes.join(' ')})\n\n` : '';
     try {
-      const r = await runTurn(history.current, prefix + q, () => ctxRef.current, t => setLive(t));
+      const r = await runTurn(history.current, prefix + q, () => ctxRef.current, t => { if (gen === generation.current) setLive(t); });
+      if (gen !== generation.current) return;
       history.current = r.contents;
-      setMsgs(m => [...m, { role: 'bot', text: r.text, traces: r.traces, actions: r.pending.map(a => ({ a, state: 'open' as const })), model: r.model }]);
+      setMsgs(m => [...m, { id: newId(), role: 'bot', text: r.text, traces: r.traces, actions: r.pending.map(a => ({ a, state: 'open' as const })), model: r.model }]);
     } catch (e: any) {
-      setMsgs(m => [...m, { role: 'bot', text: e.message || 'Something went wrong.', error: true }]);
-    } finally { setBusy(false); setLive([]); }
+      if (gen !== generation.current) return;
+      notes.current = [...pendingNotes, ...notes.current];
+      setMsgs(m => [...m, { id: newId(), role: 'bot', text: e?.message || 'Something went wrong.', error: true, retry: q }]);
+    } finally { if (gen === generation.current) { sending.current = false; setBusy(false); setLive([]); } }
   }
 
-  async function decide(mi: number, ai: number, ok: boolean) {
-    const item = msgs[mi].actions![ai]; const a = item.a;
-    let note = '';
-    if (ok) {
-      try {
-        const t = ctxRef.current.tables;
-        if (a.kind === 'create_task') { await mutate(createTask(a.draft, 'ai'), [], 'Task created from the copilot'); note = `created task "${a.draft.title}"`; }
-        if (a.kind === 'update_campaign') { await mutate(upsertCampaignMeta(t, a.campaign_id, a.patch as any), [], 'Campaign updated'); note = `updated ${a.campaign_name} (${JSON.stringify(a.patch)})`; }
-        if (a.kind === 'change_stage') { await mutate(changeStage(t, ctxRef.current.asOf, a.opportunity_id, a.stage), [], 'Stage updated'); note = `moved ${a.opportunity_name} to ${a.stage}`; }
-        notes.current.push(`The user CONFIRMED and the app ${note}.`);
-      } catch (e: any) { note = `failed: ${e.message}`; notes.current.push(`The user tried to confirm an action but it failed: ${e.message}.`); }
-    } else notes.current.push(`The user DISMISSED the proposed ${a.kind.replace('_', ' ')}.`);
-    setMsgs(m => m.map((x, i) => i !== mi ? x : { ...x, actions: x.actions!.map((y, j) => j !== ai ? y : { ...y, state: ok ? 'confirmed' : 'dismissed', note }) }));
+  const clear = () => {
+    if (!confirm('Clear this chat? The conversation and any unconfirmed drafts are removed. Tasks you already created stay.')) return;
+    generation.current++; sending.current = false; history.current = []; notes.current = []; setMsgs([]); setBusy(false); setLive([]);
+  };
+
+  const patchAction = (mi: string, ai: number, patch: Partial<ActionState>) => setMsgs(m => m.map(x => x.id !== mi ? x : { ...x, actions: x.actions!.map((y, j) => j !== ai ? y : { ...y, ...patch }) }));
+  const locks = useRef(new Set<string>());
+
+  async function confirmAction(msg: Msg, ai: number) {
+    const key = `${msg.id}:${ai}`;
+    if (locks.current.has(key)) return;
+    locks.current.add(key);
+    const { a } = msg.actions![ai];
+    patchAction(msg.id, ai, { state: 'saving', error: undefined });
+    try {
+      const { tables, asOf } = ctxRef.current;
+      let note = '', taskId: string | undefined;
+      if (a.kind === 'create_task') {
+        const recs = createTask({ ...a.draft, chat_ref: msg.id }, 'ai');
+        taskId = recs[0].data.task_id;
+        await p.mutate(recs, [], 'Task created from the copilot'); note = `created task "${a.draft.title}"`;
+      } else if (a.kind === 'update_campaign') {
+        await p.mutate(upsertCampaignMeta(tables, a.campaign_id, a.patch as any), [], 'Campaign updated'); note = `updated ${a.campaign_name} (${JSON.stringify(a.patch)})`;
+      } else {
+        await p.mutate(changeStage(tables, asOf, a.opportunity_id, a.stage), [], 'Stage updated'); note = `moved ${a.opportunity_name} to ${STAGE_LABEL[a.stage]}`;
+      }
+      notes.current.push(`The user CONFIRMED and the app ${note}.`);
+      patchAction(msg.id, ai, { state: 'confirmed', note, taskId, editing: false });
+    } catch (e: any) {
+      notes.current.push(`The user tried to confirm an action but saving failed: ${e?.message}. Nothing was changed.`);
+      patchAction(msg.id, ai, { state: 'open', error: `Not saved: ${e?.message || 'unknown error'}` });
+    } finally { locks.current.delete(key); }
+  }
+  const dismiss = (msg: Msg, ai: number) => {
+    notes.current.push(`The user DISMISSED the proposed ${msg.actions![ai].a.kind.replace('_', ' ')}.`);
+    patchAction(msg.id, ai, { state: 'dismissed' });
+  };
+
+  const model = buildModel(p.tables, p.asOf);
+  const owners = ownerList(model).map(o => o.owner_name);
+  const campName = (id?: string | null) => (id ? model.campaignsById.get(id)?.campaign_name || id : 'No campaign');
+
+  function actionCard(msg: Msg, x: ActionState, i: number) {
+    const a = x.a;
+    const locked = x.state !== 'open';
+    const setDraft = (patch: Partial<Task>) => patchAction(msg.id, i, { a: { ...(a as Extract<PendingAction, { kind: 'create_task' }>), draft: { ...(a as any).draft, ...patch } } });
+    return (
+      <div className={`action-card ${x.state}`} key={i}>
+        <span className="eyebrow">{a.kind === 'create_task' ? 'Suggested task' : a.kind === 'update_campaign' ? 'Suggested campaign change' : 'Suggested stage change'}</span>
+        {a.kind === 'create_task' ? <>
+          {x.editing && !locked ? <Field label="Title" required><input value={a.draft.title} onChange={e => setDraft({ title: e.target.value })} /></Field> : <b>{a.draft.title}</b>}
+          <div className="note">{campName(a.draft.campaign_id)}</div>
+          {!locked ? <div className="form tight">
+            <Field label="Owner">{<select value={a.draft.owner_name || ''} onChange={e => setDraft({ owner_name: e.target.value || null })}><option value="">No owner</option>{[...new Set([...owners, ...(a.draft.owner_name ? [a.draft.owner_name] : [])])].map(o => <option key={o}>{o}</option>)}</select>}</Field>
+            <Field label="Due date"><input type="date" value={a.draft.due_date || ''} onChange={e => setDraft({ due_date: e.target.value || null })} /></Field>
+            {x.editing && <Field label="Priority"><select value={a.draft.priority} onChange={e => setDraft({ priority: e.target.value as Task['priority'] })}>{['high', 'medium', 'low'].map(v => <option key={v} value={v}>{cap(v)}</option>)}</select></Field>}
+          </div> : <div className="note">{a.draft.owner_name || 'No owner'} · due {fmtDate(a.draft.due_date)} · {cap(a.draft.priority)} priority</div>}
+        </> : a.kind === 'update_campaign' ? <><b>{a.campaign_name}</b><div className="note">{Object.entries(a.patch).map(([k, v]) => `${cap(k.replace('_inr', ''))}: ${k === 'budget_inr' ? fmtINR(v as number) : v}`).join(' · ')}</div></>
+          : <><b>{a.opportunity_name}</b><div className="note">{STAGE_LABEL[a.from_stage as keyof typeof STAGE_LABEL] || a.from_stage} → {STAGE_LABEL[a.stage] || a.stage}</div></>}
+        <div className="why">Why: {a.reason}</div>
+        <ErrorNote>{x.error}</ErrorNote>
+        {x.state === 'open' || x.state === 'saving' ? <div className="row">
+          <Button className="small primary" busy={x.state === 'saving'} disabled={a.kind === 'create_task' && !a.draft.title.trim()} onClick={() => confirmAction(msg, i)}>{a.kind === 'create_task' ? 'Create task' : 'Apply change'}</Button>
+          {a.kind === 'create_task' && <Button className="small" disabled={locked} onClick={() => patchAction(msg.id, i, { editing: !x.editing })}>{x.editing ? 'Done editing' : 'Edit'}</Button>}
+          <Button className="small ghost" disabled={locked} onClick={() => dismiss(msg, i)}>Dismiss</Button>
+        </div> : x.state === 'confirmed' ? <div className="done"><Check size={14} />Saved: {x.note}{x.taskId && <button type="button" className="link-btn" onClick={() => p.openTask(x.taskId!)}>View task<ChevronRight size={14} /></button>}</div>
+          : <div className="note">Dismissed. Nothing was saved.</div>}
+      </div>
+    );
   }
 
   return (
-    <aside className="chat" aria-label="AI copilot">
-      <div className="chat-head"><div><h2>AI Growth Analyst</h2><div className="note">Answers from your live data as of {asOf}</div></div><span className="spacer" />
-        <button className="small ghost" title="API key settings" onClick={() => setShowKey(s => !s)}>⚙</button>
-        <button className="small ghost" onClick={() => { history.current = []; notes.current = []; setMsgs([]); }}>New chat</button>
-        <button className="small ghost" onClick={onClose} aria-label="Close copilot">✕</button></div>
-      {showKey && <div className="chat-foot" style={{ borderTop: 'none', borderBottom: '1px solid var(--line)' }}>
-        <div className="note">The copilot uses the server's Gemini key. If none is set, paste your own free key from Google AI Studio. It stays in this browser only.</div>
-        <div className="row"><input style={{ flex: 1 }} type="password" placeholder="Gemini API key (optional)" value={key} onChange={e => setKey(e.target.value)} /><button className="small" onClick={() => { setUserKey(key.trim()); setShowKey(false); }}>Save</button></div></div>}
-      <div className="chat-body" ref={bodyRef}>
-        {!msgs.length && <div className="note">Ask about performance, bottlenecks, the forecast, tasks or the plan. Every number comes from tool calls on the current data, and you confirm any change before it's made.</div>}
-        {msgs.map((m, i) => (
-          <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div className={`msg ${m.role}`} style={m.error ? { background: 'var(--bad-bg)', color: 'var(--bad)' } : undefined}>
-              {m.role === 'bot' && !m.error ? <div dangerouslySetInnerHTML={{ __html: md(m.text) }} /> : m.text}</div>
-            {m.traces && m.traces.length > 0 && <div className="trace">Data used: {m.traces.map((t, j) => <span key={j} className={t.ok ? '' : 'err'} title={JSON.stringify(t.args)}>{t.name}{t.ok ? '' : ' ✕'}</span>)}{m.model && <span>{m.model}</span>}</div>}
-            {m.actions?.map((x, j) => (
-              <div className="action-card" key={j}>{describe(x.a)}<div className="why">Why: {x.a.reason}</div>
-                {x.state === 'open' ? <div className="row"><button className="small primary" onClick={() => decide(i, j, true)}>Confirm</button><button className="small" onClick={() => decide(i, j, false)}>Dismiss</button></div>
-                  : <div className="note">{x.state === 'confirmed' ? `✓ Done: ${x.note}` : 'Dismissed'}</div>}
-              </div>))}
+    <aside className="copilot" aria-label="AI copilot" hidden={!p.open}>
+      <header>
+        <span className="ai-mark"><Sparkles size={16} /></span>
+        <div className="grow"><h2>Growth Analyst</h2><div className="note">{p.pageName} · data as of {fmtDate(p.asOf)}</div></div>
+        <button type="button" className="icon-btn" title="Copilot settings" aria-label="Copilot settings" onClick={p.onSettings}><SettingsIcon size={16} /></button>
+        <button type="button" className="icon-btn" title="Clear chat" aria-label="Clear chat" disabled={!msgs.length} onClick={clear}><Trash2 size={16} /></button>
+        <button type="button" className="icon-btn" title="Close copilot (the chat is kept)" aria-label="Close copilot" onClick={p.onClose}><X size={18} /></button>
+      </header>
+      <div className="chat-body" ref={bodyRef} aria-live="polite">
+        {!msgs.length && <div className="chat-intro"><p>Ask about performance, bottlenecks, the forecast, tasks or the plan.</p><p className="note">Numbers come from tool calls on the current data. Nothing is saved until you confirm it.</p></div>}
+        {msgs.map(m => (
+          <div key={m.id} id={m.id} className="turn">
+            {m.error ? <div className="msg failed" role="alert"><AlertTriangle size={16} /><div>{m.text}{m.retry && <div><Button className="small" disabled={busy} onClick={() => send(m.retry!, true)}><RotateCw size={14} />Retry</Button></div>}</div></div>
+              : m.role === 'bot' ? <div className="msg bot" dangerouslySetInnerHTML={{ __html: md(m.text) }} /> : <div className="msg user">{m.text}</div>}
+            {!!m.traces?.length && <details className="evidence"><summary>Evidence: {m.traces.length} data {m.traces.length === 1 ? 'lookup' : 'lookups'}{m.traces.some(t => !t.ok) ? ' (one failed)' : ''}</summary>
+              <ul>{m.traces.map((t, j) => <li key={j}><b>{t.name}</b> <span className={t.ok ? 'note' : 'down'}>{t.summary}</span><div className="note">{EVIDENCE[t.name] || 'App data'}</div>
+                {t.args && Object.keys(t.args).length > 0 && <code>{JSON.stringify(t.args)}</code>}</li>)}</ul>{m.model && <div className="note">Model: {m.model}</div>}</details>}
+            {m.actions?.map((x, j) => actionCard(m, x, j))}
           </div>))}
-        {busy && <div className="msg bot"><span className="note">Analysing{live.length ? `: ${live.map(t => t.name).join(', ')}` : '…'}</span></div>}
+        {busy && <div className="msg bot thinking"><span className="dots" aria-hidden><i /><i /><i /></span><span className="note">Analysing{live.length ? `: ${live.map(t => t.name).join(', ')}` : ''}</span></div>}
       </div>
-      <div className="chat-foot">
-        {!msgs.length && <div className="suggest">{SUGGESTED_QUESTIONS.map(q => <button key={q} onClick={() => send(q)}>{q}</button>)}</div>}
-        <textarea placeholder="Ask the copilot…" value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(input); } }} aria-label="Message" />
-        <div className="row"><span className="note">Enter to send · Shift+Enter for a new line</span><span className="spacer" /><button className="primary" disabled={busy || !input.trim()} onClick={() => send(input)}>Send</button></div>
-      </div>
+      <footer>
+        <div className="suggest">{p.suggestions.map(q => <button type="button" key={q} disabled={busy} onClick={() => send(q)}>{q}</button>)}</div>
+        <div className="composer">
+          <textarea rows={2} placeholder="Ask the copilot" aria-label="Message" value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (!busy) send(input); } }} />
+          <Button className="primary icon" disabled={busy || !input.trim()} onClick={() => send(input)} aria-label="Send" title={busy ? 'Waiting for the current reply' : input.trim() ? 'Send' : 'Type a question first'}><Send size={16} /></Button>
+        </div>
+        <div className="note">Enter to send · Shift+Enter for a new line</div>
+      </footer>
     </aside>
   );
 }

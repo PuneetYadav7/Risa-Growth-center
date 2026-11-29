@@ -15,4 +15,13 @@ describe('gemini proxy', () => {
     let n = 0; const fake: any = async () => { n++; return new Response(JSON.stringify({ error: { message: 'Invalid argument' } }), { status: 400 }); };
     const r = await proxyGemini({ contents: [] }, { GEMINI_API_KEY: 'k' }, fake); expect(r.status).toBe(400); expect(n).toBe(1);
   });
+  it('moves on when a model stalls, then skips it', async () => {
+    const urls: string[] = [];
+    const fake: any = (url: string, init: any) => { urls.push(url);
+      if (url.includes('/slow-model:')) return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+      return Promise.resolve(new Response(JSON.stringify({ candidates: [] }), { status: 200 })); };
+    const call = () => proxyGemini({ contents: [] }, { GEMINI_API_KEY: 'k', GEMINI_MODEL: 'slow-model' }, fake, 30);
+    const first = await call(); expect(first.status).toBe(200); expect(urls).toHaveLength(2);
+    urls.length = 0; await call(); expect(urls).toHaveLength(1); expect(urls[0]).not.toContain('slow-model');
+  });
 });

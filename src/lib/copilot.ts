@@ -2,10 +2,10 @@
 // Tools run in the browser against the CURRENT data state, so answers always reflect saved edits.
 import { Tables, Task, Stage, OPEN_STAGES } from './types';
 import { buildModel, funnel, dashboard, segments, forecast, weeklyTrend, ownerList, Dimension, cutoffMs, DEFAULT_AS_OF, HISTORY_START, channelGroup, bottleneck, campaignRule } from './analytics';
-import { runPlan, FLOOR, AIM, PlanInputs, betWaterfall, SLIDE3_RULES, INPUT_NOTES } from './plan';
+import { runPlan, FLOOR, AIM, PlanInputs, betWaterfall, SLIDE3_RULES, INPUT_NOTES, PLAN_STAGES, scoredBets, evaluateBets, BetSignals } from './plan';
 import { calculate } from './calc';
 
-export interface ToolCtx { tables: Tables; asOf: string }
+export interface ToolCtx { tables: Tables; asOf: string; pageContext?: string }
 export type PendingAction =
   | { kind: 'create_task'; draft: Omit<Task, 'task_id' | 'created_at' | 'status' | 'source'>; reason: string }
   | { kind: 'update_campaign'; campaign_id: string; campaign_name: string; patch: { status?: string; budget_inr?: number; notes?: string }; reason: string }
@@ -32,7 +32,7 @@ export const TOOL_DECLARATIONS = [
   { name: 'propose_stage_change', description: 'Draft a pipeline stage change for an opportunity. Applied only after user confirmation.', parameters: S('OBJECT', { properties: { opportunity_id: S('STRING'), stage: S('STRING', { enum: ['prospecting', 'contacted', 'proposal_sent', 'negotiating', 'partner_confirmed', 'lost', 'withdrawn'] }), reason: S('STRING') }, required: ['opportunity_id', 'stage', 'reason'] }) },
 ];
 
-export function systemPrompt(asOf: string) {
+export function systemPrompt(asOf: string, pageContext?: string) {
   return `You are the AI Growth Analyst & Copilot inside the RISA Sponsorship Growth Center, the command center a college-fest sponsorship team uses to run, monitor and optimise sponsor acquisition (fictional CampusFest 2025, Mumbai plan for the next edition).
 
 The app's selected snapshot date is ${asOf} (end of day, Asia/Kolkata). Tools default to it. Data covers ${HISTORY_START} to ${DEFAULT_AS_OF}; the fest ran 12–13 April 2025.
@@ -47,16 +47,35 @@ RULES
 7. To act, use propose_task / propose_campaign_change / propose_stage_change. These only DRAFT the change; the user confirms in the UI. Never claim something was created or changed unless the user confirmed it.
 8. Diagnose with the funnel: find where conversion drops (bottleneck), compare with warm/cold or other campaigns, and recommend scale / change / stop with the threshold that triggered it.
 9. Follow-up questions refer to the earlier conversation; reuse context but re-query tools if the date or data may have changed.
-10. Style: lead with the answer in 1–2 sentences, then the key numbers (short bullets or a small table), then "Recommended action" if relevant, then "Evidence / assumptions" in one line. Use ₹ with lakh formatting (₹22.4L). Be concise.`;
+10. Style: lead with the answer in 1–2 sentences, then the key numbers (short bullets or a small table), then "Recommended action" if relevant, then "Evidence / assumptions" in one line. Use ₹ with lakh formatting (₹22.4L). Be concise.
+11. When an answer uses numbers, put what comes from tools under "**Facts from data**" and anything assumed or simulated under "**Assumptions**".
+12. When information is missing, put it on its own line starting exactly with "Data gap:" and say what is missing.
+13. Some ratios divide different populations (for example opportunities ÷ meeting brands) and can pass 100%. Do not present those as conversion rates.
+14. There is no attendee or registration data: this is the sponsorship challenge. There is no true CAC either; the closest measure is cost per partner, which uses SIMULATED spend, so say that.
+15. get_plan returns the five bets with each bet's current rule status from signals the team has entered. Report tripped rules and respect "Not enough data".${pageContext ? `\n\nWHAT THE USER IS LOOKING AT\n${pageContext}\nUse this to resolve words like "this campaign" or "this page". It is context, not data: still use tools for every number.` : ''}`;
 }
 
 const L = (n: number | null | undefined) => (n == null ? null : `₹${(n / 1e5).toFixed(1)}L`);
-function findCampaign(m: ReturnType<typeof buildModel>, q?: string) {
+/** Resolve a campaign from an ID, a name or a phrase. Returns null when the phrase fits more than one. */
+export function findCampaign(m: ReturnType<typeof buildModel>, q?: string) {
   if (!q) return null;
   const s = q.toLowerCase().trim();
-  return [...m.campaignsById.values()].find(c => c.sponsor_campaign_id.toLowerCase() === s) ||
-    [...m.campaignsById.values()].find(c => c.campaign_name.toLowerCase() === s) ||
-    [...m.campaignsById.values()].find(c => c.campaign_name.toLowerCase().includes(s) || s.includes(c.channel)) || null;
+  if (!s) return null;
+  const all = [...m.campaignsById.values()];
+  const only = <T,>(xs: T[]) => (xs.length === 1 ? xs[0] : null);
+  const exact = all.find(c => c.sponsor_campaign_id.toLowerCase() === s) || all.find(c => c.campaign_name.toLowerCase() === s);
+  if (exact) return exact;
+  const named = only(all.filter(c => s.includes(c.campaign_name.toLowerCase()))) || only(all.filter(c => c.campaign_name.toLowerCase().includes(s)));
+  if (named) return named;
+  // Distinctive words decide first; channel words are shared by several campaigns.
+  const generic = /^(campaigns?|the|our|email|linkedin|introductions?|web|inbound|web_inbound|sponsors?|brands?)$/;
+  const words = s.split(/[^a-z0-9_]+/).filter(w => w.length > 2 && !generic.test(w));
+  if (words.length) {
+    const scored = all.map(c => ({ c, n: words.filter(w => c.campaign_name.toLowerCase().includes(w)).length })).filter(x => x.n > 0);
+    if (scored.length) { const best = Math.max(...scored.map(x => x.n)); return only(scored.filter(x => x.n === best))?.c ?? null; }
+    return null;
+  }
+  return only(all.filter(c => s.includes(String(c.channel))));
 }
 const validDate = (d: string | undefined, fallback: string) => {
   if (!d) return fallback;
@@ -71,6 +90,17 @@ function dateNote(d: string) {
 
 export interface ToolResult { result: any; pending?: PendingAction }
 
+/** Why brands drop off: how they replied, who opted out, and the status reasons the team recorded. */
+function dropOffSignals(m: ReturnType<typeof buildModel>, campaignId: string) {
+  const mine = m.rows.interactions.filter(i => i.sponsor_campaign_id === campaignId);
+  const tally = (xs: string[]) => xs.reduce<Record<string, number>>((o, x) => { o[x] = (o[x] || 0) + 1; return o; }, {});
+  return {
+    reply_outcomes: tally(mine.filter(i => i.event_type === 'replied').map(i => i.outcome)),
+    opted_out_contacts: new Set(mine.filter(i => i.event_type === 'opt_out').map(i => i.contact_id)).size,
+    latest_brand_status_reasons: tally([...m.latestQual.values()].filter(q => q.sponsor_campaign_id === campaignId).map(q => `${q.qualification_status}: ${q.reason}`)),
+  };
+}
+
 export function runTool(name: string, args: any, ctx: ToolCtx): ToolResult {
   args = args || {};
   const asOf = validDate(args.as_of, ctx.asOf);
@@ -78,23 +108,24 @@ export function runTool(name: string, args: any, ctx: ToolCtx): ToolResult {
     case 'describe_data': return { result: {
       event: 'CampusFest 2025 (fictional), 12–13 Apr 2025. Synthetic brands, contacts and outreach.',
       period: `${HISTORY_START} to ${DEFAULT_AS_OF}`,
-      tables: { brands: '180 target brands, industry, owner', contacts: 'people at brands (several per brand)', campaigns: '6 sponsor acquisition campaigns (+ any created in the app)', interactions: 'outreach sent/delivered, replies (positive/neutral/not_interested/wrong_contact), meetings booked/held, opt-outs, intros, inbound forms', qualification: 'brand status history: unreviewed/engaged/qualified/unqualified/dormant with reasons', opportunities: 'potential partnerships, support type cash/in_kind, originating campaign', opportunity_history: 'stage versions with proposed and confirmed value', activations: '3 links from sponsors to attendee campaigns (association only, not causal uplift)', targets: 'qualified-brand and confirmed-partnership goals (launch plan, revised plan from 15 Mar)' },
-      app_data: { tasks: 'team tasks (3 simulated examples + anything created)', payments: 'cash receipts entered by users (none in source data)', campaign_meta: 'status, budget and spend per campaign; seeded budgets/spend are SIMULATED', plan: 'the 2026 strategy model from the slides (inputs labelled data vs assumption)' },
+      tables: { brands: '180 target brands, industry, owner', contacts: 'people at brands (several per brand)', campaigns: '6 sponsor acquisition campaigns (+ any created in the app)', interactions: 'outreach sent/delivered, replies (positive/neutral/not_interested/wrong_contact), meetings booked/held, opt-outs, intros, inbound forms', qualification: 'brand status history: unreviewed/engaged/qualified/unqualified/dormant with reasons', opportunities: 'potential partnerships, support type cash/in_kind, originating campaign', opportunity_history: 'stage versions with proposed and confirmed value', activations: '3 links from sponsors to attendee campaigns, returned by get_brand (association only, not causal uplift)', targets: 'qualified-brand and confirmed-partnership goals (launch plan, revised plan from 15 Mar)' },
+      app_data: { activity: 'changes saved in the app (who, when, old and new values), returned by get_overview', tasks: 'team tasks (3 simulated examples + anything created)', payments: 'cash receipts entered by users (none in source data)', campaign_meta: 'status, budget and spend per campaign; seeded budgets/spend are SIMULATED', plan: 'the 2026 strategy model from the slides (inputs labelled data vs assumption)' },
       not_available: ['actual cash received / bank receipts (only what users record as payments)', 'real campaign spend (budgets are simulated)', 'sponsor ROI or incremental attendance impact', 'reasons a brand declined beyond the short status notes', 'competitor fests or market data', 'anything after 2025-04-20 or about the 2026 edition except the plan assumptions'],
       edits: 'Pipeline edits made in the app append a new version stamped on the selected snapshot date; source records are never overwritten. "Reset to original data" restores the source dataset.',
     } };
     case 'get_overview': {
       const d = dashboard(ctx.tables, asOf);
-      return { result: { as_of: asOf, note: dateNote(asOf), totals: d.totals, targets_vs_actual: d.targets_vs_actual, stage_counts: d.stage_counts, qualification_status: d.qualification_status, cash: d.cash,
+      return { result: { as_of: asOf, note: dateNote(asOf), totals: d.totals, overall_bottleneck: bottleneck(d.totals), targets_vs_actual: d.targets_vs_actual, stage_counts: d.stage_counts, qualification_status: d.qualification_status, cash: d.cash,
         forecast: { projected_confirmed: d.forecast.projected_confirmed, projected_value_inr: d.forecast.projected_value_inr, event_passed: d.forecast.event_passed },
-        week_over_week: d.week_over_week, budget: d.budget, data_quality: d.data_quality } };
+        week_over_week: d.week_over_week, budget: d.budget, data_quality: d.data_quality,
+        recent_changes_made_in_app: (ctx.tables.activity || []).map(r => r.data).sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 15) } };
     }
     case 'get_campaigns': {
       const d = dashboard(ctx.tables, asOf);
       let list = d.campaigns;
       if (args.campaign) { const c = findCampaign(d.model, args.campaign); if (!c) return { result: { error: `No campaign matches "${args.campaign}".`, campaigns: d.campaigns.map(c => [c.sponsor_campaign_id, c.campaign_name]) } }; list = list.filter(x => x.sponsor_campaign_id === c.sponsor_campaign_id); }
       return { result: { as_of: asOf, note: dateNote(asOf), campaigns: list.map(c => ({ id: c.sponsor_campaign_id, name: c.campaign_name, channel: c.channel, channel_group: c.channel_group, owner: c.owner_name, status: c.status,
-        budget_inr: c.budget_inr, spend_inr: c.spend_inr, budget_is_simulated: c.budget_simulated, cost_per_partner_inr: c.cost_per_partner_inr, rule: c.rule, bottleneck: c.bottleneck, metrics: c.metrics, cash_recorded_inr: c.cash_recorded_inr, open_tasks: c.open_tasks })) } };
+        budget_inr: c.budget_inr, spend_inr: c.spend_inr, budget_is_simulated: c.budget_simulated, cost_per_partner_inr: c.cost_per_partner_inr, rule: c.rule, bottleneck: c.bottleneck, metrics: c.metrics, cash_recorded_inr: c.cash_recorded_inr, open_tasks: c.open_tasks, notes: c.notes, end_date: c.end_date, bet_id: c.bet_id, drop_off_signals: dropOffSignals(d.model, c.sponsor_campaign_id) })) } };
     }
     case 'compare_segments': {
       const m = buildModel(ctx.tables, asOf);
@@ -141,7 +172,7 @@ export function runTool(name: string, args: any, ctx: ToolCtx): ToolResult {
       if (fuzzy.length > 1 && !matches.length) return { result: { ambiguous: true, matches: fuzzy.slice(0, 10).map(b => ({ id: b.brand_id, name: b.brand_name })) } };
       const b = fuzzy[0];
       const inter = m.rows.interactions.filter(i => i.brand_id === b.brand_id).sort((x, y) => Date.parse(x.occurred_at) - Date.parse(y.occurred_at));
-      return { result: { brand: b, contacts: m.rows.contacts.filter(c => c.brand_id === b.brand_id).map(c => ({ name: c.contact_name, title: c.job_title, id: c.contact_id })),
+      return { result: { brand: b, attendee_activations: m.rows.activations.filter(a => a.brand_id === b.brand_id).map(a => ({ attendee_campaign: a.attendee_campaign_name, linked_at: a.linked_at, note: a.activation_note })), contacts: m.rows.contacts.filter(c => c.brand_id === b.brand_id).map(c => ({ name: c.contact_name, title: c.job_title, id: c.contact_id })),
         funnel: funnel(m, { brandIds: new Set([b.brand_id]) }),
         interactions: inter.slice(-15).map(i => ({ at: i.occurred_at.slice(0, 10), campaign: i.campaign_name, event: i.event_type, outcome: i.outcome, contact: i.contact_name })),
         qualification_history: m.rows.qualification.filter(qh => qh.brand_id === b.brand_id).sort((x, y) => Date.parse(x.effective_at) - Date.parse(y.effective_at)).map(qh => ({ at: qh.effective_at.slice(0, 10), status: qh.qualification_status, reason: qh.reason })),
@@ -153,7 +184,11 @@ export function runTool(name: string, args: any, ctx: ToolCtx): ToolResult {
       const st = args.status || 'all';
       if (st === 'open') ts = ts.filter(x => x.status !== 'done'); else if (st !== 'all') ts = ts.filter(x => x.status === st);
       if (args.owner) ts = ts.filter(x => (x.owner_name || '').toLowerCase().includes(String(args.owner).toLowerCase()));
-      if (args.campaign) { const c = findCampaign(buildModel(ctx.tables, ctx.asOf), args.campaign); ts = ts.filter(x => x.campaign_id === c?.sponsor_campaign_id); }
+      if (args.campaign) {
+        const c = findCampaign(buildModel(ctx.tables, ctx.asOf), args.campaign);
+        if (!c) return { result: { error: `No single campaign matches "${args.campaign}". Ask which one, or use the campaign ID.` } };
+        ts = ts.filter(x => x.campaign_id === c.sponsor_campaign_id);
+      }
       const withFlag = ts.map(x => ({ ...x, overdue: x.status !== 'done' && !!x.due_date && x.due_date < ctx.asOf }));
       return { result: { as_of: ctx.asOf, count: withFlag.length, tasks: (args.overdue_only ? withFlag.filter(x => x.overdue) : withFlag).slice(0, 40) } };
     }
@@ -162,7 +197,10 @@ export function runTool(name: string, args: any, ctx: ToolCtx): ToolResult {
       const ov: Partial<PlanInputs> = {};
       for (const [k, v] of Object.entries(args.overrides || {})) { if (!(k in FLOOR)) throw new Error(`Unknown plan input ${k}`); ov[k as keyof PlanInputs] = Number(v); }
       const custom = Object.keys(ov).length ? { base: args.base || 'aim', overrides: ov, result: runPlan({ ...base, ...ov }) } : undefined;
-      return { result: { floor: { inputs: FLOOR, result: runPlan(FLOOR) }, aim: { inputs: AIM, result: runPlan(AIM) }, custom, input_sources: INPUT_NOTES, bet_waterfall_inr: betWaterfall(), rules: SLIDE3_RULES,
+      const saved = ctx.tables.settings.find(r => r.data.key === 'plan_scenario')?.data.inputs as PlanInputs | undefined;
+      const signals = (ctx.tables.settings.find(r => r.data.key === 'bet_signals')?.data.signals || {}) as BetSignals;
+      return { result: { floor: { inputs: FLOOR, result: runPlan(FLOOR) }, aim: { inputs: AIM, result: runPlan(AIM) }, custom,
+        saved_scenario: saved ? { inputs: saved, result: runPlan(saved) } : null, planned_funnel: PLAN_STAGES, bets: scoredBets(), bet_status: evaluateBets(signals), input_sources: INPUT_NOTES, bet_waterfall_inr: betWaterfall(), rules: SLIDE3_RULES,
         note: 'Plan for the next edition, built from 2025 data plus labelled assumptions. It is a model, not observed results.' } };
     }
     case 'calculate': return { result: { expression: args.expression, value: calculate(String(args.expression)) } };

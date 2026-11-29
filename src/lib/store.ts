@@ -22,8 +22,11 @@ const LS_KEY = 'risa-growth-center:v1';
 class LocalStore implements Store {
   mode = 'local' as const;
   private read(): Rec[] | null { try { const s = localStorage.getItem(LS_KEY); return s ? JSON.parse(s) : null; } catch { return null; } }
-  private write(recs: Rec[]) { try { localStorage.setItem(LS_KEY, JSON.stringify(recs)); } catch (e) { console.warn('localStorage write failed', e); } }
-  async load() { const r = this.read(); if (r) return group(r); const s = seedTables(); this.write(flatten(s)); return s; }
+  private write(recs: Rec[]) {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(recs)); }
+    catch { throw new Error('This browser refused to save (storage is full or blocked).'); }
+  }
+  async load() { const r = this.read(); if (r) return group(r); const s = seedTables(); try { this.write(flatten(s)); } catch (e) { console.warn(e); } return s; }
   async upsert(recs: Rec[]) {
     const cur = this.read() || flatten(seedTables());
     const idx = new Map(cur.map((r, i) => [r.pk, i]));
@@ -62,9 +65,13 @@ class SupaStore implements Store {
   async upsert(recs: Rec[]) { await this.insertAll(recs); }
   async remove(pks: string[]) { const { error } = await this.sb.from('records').delete().in('pk', pks); if (error) throw error; }
   async reset() {
-    const { error } = await this.sb.from('records').delete().neq('pk', '');
-    if (error) throw error;
-    const s = seedTables(); await this.insertAll(flatten(s)); return s;
+    // Restore the original rows first, then delete the extras, so a failure part-way never leaves the table empty.
+    const s = seedTables(); const seed = flatten(s);
+    const keep = new Set(seed.map(r => r.pk));
+    await this.insertAll(seed);
+    const extra = (await this.all()).map(r => r.pk).filter(pk => !keep.has(pk));
+    for (let i = 0; i < extra.length; i += 200) await this.remove(extra.slice(i, i + 200));
+    return s;
   }
 }
 

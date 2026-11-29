@@ -13,18 +13,18 @@ A working command center for a college-fest sponsorship team: analytics dashboar
 
 | Brief requirement | Where it lives |
 |---|---|
-| **Measure:** full funnel, campaign KPIs, targets vs actuals, conversion rates, budgets, projected outcomes | **Measure** tab: 6 KPI tiles (partnerships vs goal, confirmed value split cash/in-kind, cash recorded, qualified brands vs goal, open pipeline, projected partnerships), brand funnel with step conversion, weekly confirmed-vs-goal and qualified-vs-goal charts, campaign KPI table with budget, spend, cost per partner and rule status |
-| **Diagnose:** what works, what underperforms, bottlenecks, drivers of change | **Diagnose** tab: segment comparison (warm vs cold, campaign, channel, owner, industry), per-campaign biggest drop-off step, 7-day change per campaign, stalled-deal list, data-quality report |
-| **Support decisions:** prioritise, allocate, scale / change / stop | **Decide** tab: rule board (Scale / Change / Stop / Watch / Not enough data, each with the reason), reallocation callout, team-load table, value ranking. **2026 plan** tab: the slide model with editable assumptions, the bet waterfall and the slide-3 thresholds |
-| **Manage execution:** campaigns, tasks, owners, deadlines, action items; edits update analytics | **Campaigns & tasks** tab (status, budget, spend, notes, new campaigns; tasks with owner, due date, priority, status, overdue flags) and **Pipeline** tab (stage changes, new opportunities, payments). Every chart and the copilot recompute immediately |
-| **AI Growth Analyst & Copilot** (brownie points) | Right-hand panel. 15 function-calling tools over the current data; drafts tasks, campaign changes and stage changes that you **Confirm** or **Dismiss**; follow-up questions; says when the data can't answer |
-| Persistent changes, reliable updates | Supabase (shared) or browser storage (per device); "Reset to original data" restores the source dataset |
+| **Measure:** full funnel, campaign KPIs, targets vs actuals, conversion rates, budgets, projected outcomes | **Overview** (KPI cards with 2025 goals and next-edition targets, weekly actual vs goal, spend vs budget, cost per partner, forecast), **Funnel** (prospects → conversations → proposals → signed → cash, 2025 actual vs deck plan), **Campaigns** (budget and funnel metrics per campaign) |
+| **Diagnose:** what works, what underperforms, bottlenecks, drivers of change | **Funnel**: stage drill-down to campaigns, warm/cold, campaign, channel, owner and industry breakdowns, biggest drop per campaign, 7/14/30-day change by campaign, stalled deals. Data quality is on **Data & Assumptions** |
+| **Support decisions:** prioritise, allocate, scale / change / stop | **Campaigns** (flags, decision board, reallocation note, one-click rule task), **Budget & Scenarios** (budget by campaign, plan scenarios, five ranked bets, slide 3 early-signal tracker, each bet's funnel against plan), **Needs attention** on Overview |
+| **Manage execution:** campaigns, tasks, owners, deadlines, action items; edits update analytics | **Campaigns** (add; edit status, owner, deadline, budget, spend, notes, bet), **Tasks** (table and board; add, edit, move, delete with confirmation; overdue flags; team load), **Pipeline** (stage changes, new deals, payments, days to sign, advances not recorded). An **activity log** records who changed what |
+| **AI Growth Analyst & Copilot** (brownie points) | Docked panel on every page; the chat stays when you change page or close the panel. 15 function-calling tools over current data; knows the open page and campaign; drafts tasks, campaign changes and stage changes that you confirm or dismiss; shows evidence and data gaps |
+| Persistent changes, reliable updates | Supabase (shared) or browser storage (per device); failed saves are rolled back and reported; "Reset to original data" restores the source dataset |
 
 ### One complete workflow (demo script)
-1. **Measure:** 24 of 28 partnerships (86% of goal), ₹22.4L confirmed, but **₹0 cash recorded**. The callout explains why: the source has no payments.
+1. **Overview:** 24 of 28 partnerships (86% of goal), ₹22.4L confirmed, but **₹0 cash recorded**. The callout explains why: the source has no payments.
 2. Ask the copilot: *"Which campaigns should we scale, change or stop, and why?"* It calls `get_campaigns` and answers. Scale: Warm Intros, Partner Interest Form, Creator Referrals. Stop: Brand Discovery Email, Brand Leader LinkedIn, Past Conversation Revival (0 partners from 141 cold brands). Each verdict comes with its rule and numbers.
 3. Follow-up: *"Why is LinkedIn not converting?"* It finds the bottleneck at negotiation → confirmed (0 of 6, 9 deals stalled) and notes the 61% reply rate, so **a reply is not qualification**.
-4. *"Draft a task to fix it."* An action card appears (owner, due date, campaign, reason). Click **Confirm**: the task is saved, shows in **Campaigns & tasks** with an "AI, confirmed" tag, and the copilot is told it was created.
+4. *"Draft a task to fix it."* An action card appears (owner and due date are editable). Click **Create task**: the task is saved, **View task** opens it on **Tasks** with an "AI, confirmed" tag that links back to the chat message, the activity log records it, and the copilot is told it was created. A task does not change funnel results or a campaign's flag; to change campaign status, confirm a separate campaign-change card.
 5. *"How much cash have we actually collected?"* The answer is ₹0 recorded: the data has no receipts, ₹22.4L is reported value, and expected collectible is an assumption. It says what data would be needed.
 6. In **Pipeline**, record a ₹40K advance on a confirmed deal, then ask again. The answer updates to ₹0.4L recorded.
 7. Change the **snapshot date** to 1 Mar 2025. Everything (and the copilot) now shows 10 of 20 under the launch plan, and no later outcomes leak in.
@@ -69,10 +69,10 @@ Implemented in `src/lib/analytics.ts` and covered by tests:
 | Bottleneck | The funnel step with the lowest conversion, among steps with 3+ items entering |
 | Projected partnerships | Confirmed + Σ(open deal × historical win rate from its current stage, per warm/cold group; overall rate if fewer than 5 closed examples). Zero after the event ends |
 
-### Scale / change / stop rules (campaign level, Decide tab)
-- **Scale:** ≥30% of brands become partners **and** ≥60% win rate
+### Scale / change / stop rules (campaign level, Campaigns page)
+- **Scale:** 3+ closed deals, ≥30% of brands become partners **and** ≥60% win rate
 - **Stop:** 20+ brands, 0 partners, **and** 3+ closed or 5+ stalled deals
-- **Change:** 3+ opportunities but under 30% win rate (people engage, but deals don't close)
+- **Change:** 3+ closed deals and 3+ opportunities but under 30% win rate (people engage, but deals don't close)
 - **Not enough data:** under 5 brands or under 3 closed deals
 
 ---
@@ -148,8 +148,10 @@ Stage rates (meeting → proposal → signed): new warm brands use the 2025 rate
 - **Grounding:** the model never sees raw tables. It calls **15 tools** that run in the browser on the *current* saved data and the selected snapshot date (`src/lib/copilot.ts`): `describe_data`, `get_overview`, `get_campaigns`, `compare_segments`, `get_trend`, `compare_dates`, `list_opportunities`, `get_brand`, `get_forecast`, `list_tasks`, `get_plan` (with what-if overrides), `calculate` (exact arithmetic, no `eval`), and three **propose_*** tools.
 - **Connected to execution:** `propose_task`, `propose_campaign_change` and `propose_stage_change` only *draft* a change. The user confirms or dismisses it in an action card, and the next message tells the model what happened. Confirmed AI tasks are tagged in the task list.
 - **Honest about uncertainty:** the system prompt requires a tool result for every number, a label on any judgement, a "not enough data" flag on small samples, and a plain statement when the data can't answer, including what data would be needed. `describe_data` lists what's missing (receipts, real spend, sponsor ROI, reasons for declines, anything after 20 Apr 2025).
-- **Follow-ups:** the full conversation (including tool calls) is kept, so "and for creators?" works. The **New chat** button clears it.
-- **Transparency:** every answer lists the tools it used. Hover a tool to see its arguments.
+- **Follow-ups:** the full conversation (including tool calls) is kept across pages and when the panel is closed, so "and for creators?" works. **Clear chat** (with confirmation) removes it; reloading the browser also starts a new chat.
+- **Context:** the model is told which page and campaign are open. This is context only; numbers still come from tools.
+- **Transparency:** each answer has an **Evidence** chip listing every lookup, the tables and fields it reads, its arguments and a result summary (not individual row IDs). Missing information is shown as a "Data gap" callout.
+- **Why brands drop off:** campaign lookups include reply outcomes, opt-outs and recorded brand-status reasons; brand lookups include sponsor activations; the overview lookup includes recent in-app changes.
 
 ---
 
@@ -159,7 +161,7 @@ Stage rates (meeting → proposal → signed): new warm brands use the 2025 rate
 ```bash
 npm install
 npm run dev          # http://localhost:5173 — data is saved in your browser
-npm test             # 33 automated tests
+npm test             # 51 automated tests
 ```
 For the copilot locally, create `.env` with `GEMINI_API_KEY=...`, or paste a key in the copilot's ⚙ settings.
 
@@ -183,7 +185,7 @@ Without the Supabase variables the app still works, saving in each viewer's brow
 | Tool | Plan | Used for |
 |---|---|---|
 | Claude (Anthropic) | paid | Data analysis, model calculations, slide drafting, writing and testing the app code |
-| React 19, Vite 8, TypeScript | open source | Front end and build |
+| React 19, Vite 8, TypeScript, lucide-react | open source | Front end, icons and build |
 | Supabase (`@supabase/supabase-js`) | free tier | Persistent shared storage |
 | Google Gemini API | free tier | Copilot model (function calling) |
 | Vercel | Hobby (free) | Hosting and the serverless proxy |
@@ -192,17 +194,20 @@ Without the Supabase variables the app still works, saving in each viewer's brow
 No templates were used. Charts are hand-written SVG. Everything was **verified**: the analytics are checked against an independent Python analysis of the dataset (tests assert 24 partners, ₹22.4L, ₹20.0L cash, 60 qualified, 141 cold brands, duplicate counts, target versions, no leakage into earlier snapshots), and the plan model reproduces the slide numbers (₹20.4L / ₹45.6L).
 
 ## 8. Testing
-- `tests/analytics.test.ts`: dataset rules, the warm/cold split, targets, snapshot isolation, forecast, rules, the plan model, and edits flowing through to analytics (stage change → +1 partner; payment → cash recorded).
+- `tests/analytics.test.ts`: dataset rules, the warm/cold split, targets, snapshot isolation, forecast, rules, the plan model, and edits flowing through to analytics.
 - `tests/copilot.test.ts`: every tool runs on real data and stays under the size limit; owner and campaign name matching; the calculator rejects code and division by zero.
 - `tests/proxy.test.ts`: key required, model fallback, key sent in a header (not the URL), no retry on bad requests.
-- End-to-end (Playwright): chat → tool calls → drafted task → Confirm → task visible → stage change updates KPIs → persists after reload → earlier snapshot shows the launch-plan goal.
+- `tests/fixes.test.ts`: newest edit wins, money and date validation, campaign matching, rule sample sizes, agreement with the deck (appendix actuals, slide 2 adds and scores, slide 3 boundaries), activity log, task deletion and copilot drop-off data.
+- Browser run (Playwright with Microsoft Edge, scripted model, local storage; the script is not part of this repo): 66 checks covering propagation, persistence, double clicks, chat, confirm-before-save, reset, failed saves, and 1440 / 1024 / 390 px layouts. Live Gemini and Supabase were not part of this run.
 
 ## 9. Known limitations
 - **Synthetic data, one season.** Rates come from one fictional fest. The plan treats them as priors, not certainties.
-- **No real cash or spend data.** Budgets and spend are simulated (labelled in the UI). Cash is only what users record.
-- **Copilot quality depends on Gemini.** Free-tier rate limits can slow replies, and the model can still phrase things imperfectly. The guardrails (tools for every number, confirm-to-act) reduce but don't remove that risk. It was tested end to end with a mocked model, not against live Gemini in this build environment.
-- **Demo security.** The Supabase policy lets anyone with the link read and write (fine for synthetic data). Real use needs Supabase Auth and per-role policies.
-- **Backdated edits.** Edits are stamped on the selected snapshot date. Editing while viewing an old date inserts a version in the past, which is intended for what-ifs but worth knowing.
+- **No real cash or spend data.** Budgets and spend are simulated (labelled in the UI). Cash is only what users record. "Advance not recorded" does not mean unpaid.
+- **No next-edition data yet.** Bet signals are typed in by the team, and a bet's funnel is empty until campaigns are linked to it. The deck's "flags tripped rules every Monday" is on demand: rules show on Overview and the copilot checks them when asked. There is no scheduler.
+- **No budget-to-result model.** Moving budget does not predict more partners; the copilot should say the data cannot answer that.
+- **Funnel plan comparison.** The base plan works renewals and new warm brands only, so compare it with the Warm filter. The deck gives no stop threshold per funnel stage.
+- **Copilot quality depends on Gemini.** Free-tier rate limits can slow replies, and the model can still phrase things imperfectly. The guardrails (tools for every number, confirm-to-act) reduce but don't remove that risk. It was tested with a scripted model, not against live Gemini.
+- **Demo security.** The Supabase policy lets anyone with the link read, write and delete, and `/api/gemini` accepts requests from any caller using your key. "Acting as" is a label, not a sign-in, so the activity log is not an audit trail. Real use needs authentication, per-role policies and rate limits.
+- **Multiple users.** There is no live sync (use Refresh) and simultaneous edits to one record are last-write-wins.
+- **Backdated edits.** Edits are stamped on the selected snapshot date. Editing while viewing an old date inserts a version in the past; a later version still wins on later dates. Tasks and campaign settings are not versioned by date.
 - **Single sponsor currency (INR) and one fest;** no multi-event support.
-
-  

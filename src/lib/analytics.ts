@@ -303,11 +303,11 @@ export type RuleStatus = 'Scale' | 'Change' | 'Stop' | 'Watch' | 'Not enough dat
 export function campaignRule(f: FunnelMetrics, eventPassed: boolean): { status: RuleStatus; reason: string } {
   if (f.brands_touched < 5) return { status: 'Not enough data', reason: `Only ${f.brands_touched} brands touched (need 5+).` };
   const closed = f.confirmed + f.lost + f.withdrawn;
-  if ((f.brand_to_confirmed_pct ?? 0) >= 30 && (f.win_rate_pct ?? 0) >= 60)
+  if (closed >= 3 && (f.brand_to_confirmed_pct ?? 0) >= 30 && (f.win_rate_pct ?? 0) >= 60)
     return { status: 'Scale', reason: `${f.brand_to_confirmed_pct}% of brands became confirmed partners and ${f.win_rate_pct}% of closed deals were won.` };
   if (f.brands_touched >= 20 && f.confirmed === 0 && (closed >= 3 || f.stalled_open >= 5))
     return { status: 'Stop', reason: `0 confirmed partners from ${f.brands_touched} brands; ${f.lost + f.withdrawn} lost or withdrawn and ${f.stalled_open} open deals stalled 10+ days.` };
-  if (f.opportunities >= 3 && (f.win_rate_pct === null || f.win_rate_pct < 30))
+  if (closed >= 3 && f.opportunities >= 3 && (f.win_rate_pct ?? 0) < 30)
     return { status: 'Change', reason: `Brands engage (${f.meeting_brands} meetings, ${f.opportunities} opportunities) but only ${f.confirmed} confirmed: fix the late stages.` };
   if (closed < 3) return { status: 'Not enough data', reason: `Only ${closed} closed deals so far.` };
   return { status: 'Watch', reason: `Mixed: ${f.brand_to_confirmed_pct}% brand-to-partner, win rate ${f.win_rate_pct ?? '–'}%.` + (eventPassed ? ' Event has passed.' : '') };
@@ -318,6 +318,7 @@ export interface CampaignView extends Row {
   sponsor_campaign_id: string; campaign_name: string; channel: string; owner_name: string; objective: string;
   channel_group: string; metrics: FunnelMetrics; rule: { status: RuleStatus; reason: string };
   bottleneck: ReturnType<typeof bottleneck>; status: string; budget_inr: number | null; spend_inr: number | null;
+  end_date: string | null; bet_id: string | null;
   budget_simulated: boolean; notes?: string; cost_per_partner_inr: number | null; cash_recorded_inr: number; open_tasks: number;
 }
 export function dashboard(tables: Tables, asOf: string) {
@@ -333,8 +334,10 @@ export function dashboard(tables: Tables, asOf: string) {
     const cf = funnel(m, { campaignIds: [c.sponsor_campaign_id] });
     const mt = meta.get(c.sponsor_campaign_id);
     const paid = payments.filter(p => m.latestOpp.get(p.opportunity_id)?.sponsor_campaign_id === c.sponsor_campaign_id).reduce((s, p) => s + p.amount_inr, 0);
-    return <CampaignView>{
+    return <CampaignView><unknown>{
       ...c, channel_group: channelGroup(c.channel), metrics: cf, rule: campaignRule(cf, fc.event_passed), bottleneck: bottleneck(cf),
+      owner_id: mt?.owner_id ?? c.owner_id, owner_name: mt?.owner_name ?? c.owner_name,
+      end_date: mt?.end_date ?? (c.planned_end_at ? String(c.planned_end_at).slice(0, 10) : null), bet_id: mt?.bet_id || null,
       status: mt?.status ?? 'active', budget_inr: mt?.budget_inr ?? null, spend_inr: mt?.spend_inr ?? null, budget_simulated: mt?.simulated ?? true, notes: mt?.notes,
       cost_per_partner_inr: mt && cf.confirmed ? Math.round(mt.spend_inr / cf.confirmed) : null,
       cash_recorded_inr: paid,
