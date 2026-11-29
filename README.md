@@ -204,3 +204,5 @@ No templates were used. Charts are hand-written SVG. Everything was **verified**
 - **Demo security.** The Supabase policy lets anyone with the link read and write (fine for synthetic data). Real use needs Supabase Auth and per-role policies.
 - **Backdated edits.** Edits are stamped on the selected snapshot date. Editing while viewing an old date inserts a version in the past, which is intended for what-ifs but worth knowing.
 - **Single sponsor currency (INR) and one fest;** no multi-event support.
+
+  
