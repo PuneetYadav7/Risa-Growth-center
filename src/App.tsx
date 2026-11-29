@@ -56,7 +56,6 @@ export default function App() {
   const [toast, setToast] = useState('');
   const [version, setVersion] = useState(0);
   const [chatVersion, setChatVersion] = useState(0);
-  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [campaignId, setCampaignId] = useState<string | null>(null);
   const [focusTask, setFocusTask] = useState<string | null>(null);
@@ -66,7 +65,7 @@ export default function App() {
 
   const setChatOpen = (v: boolean) => { setChatOpenState(v); if (!narrow()) setChatPref(v ? 'open' : 'closed'); };
   const adopt = (t: Tables) => {
-    tablesRef.current = t; setTables(t); setUpdatedAt(new Date());
+    tablesRef.current = t; setTables(t);
     setScenario({ ...AIM, ...(t.settings.find(r => r.data.key === 'plan_scenario')?.data.inputs || {}) });
   };
   const load = () => { setError(''); store.current.load().then(adopt).catch(e => setError(`Could not load data: ${e.message}`)); };
@@ -87,7 +86,7 @@ export default function App() {
     try {
       if (all.length) await store.current.upsert(all);
       if (removed.length) await store.current.remove(removed);
-      setUpdatedAt(new Date()); setError('');
+      setError('');
       if (msg) setToast(`${msg}`);
     } catch (e: any) {
       // Show what storage really holds; fall back to the state before this change.
@@ -145,7 +144,6 @@ export default function App() {
             onChange={e => { const v = e.target.value; if (v) setAsOf(v < HISTORY_START ? HISTORY_START : v > DEFAULT_AS_OF ? DEFAULT_AS_OF : v); }} /></label>
           {asOf !== DEFAULT_AS_OF && <Button className="small" onClick={() => setAsOf(DEFAULT_AS_OF)}>Latest</Button>}
           <span title="Switches the next-edition plan targets on Overview, Funnel and Budget. 2025 goals do not change."><Segmented label="Plan target" value={planCase} options={[['floor', 'Base'], ['aim', 'Stretch']]} onChange={setPlanCase} /></span>
-          <span className="updated" title={`Last updated. Changes are saved ${store.current.mode === 'supabase' ? 'to Supabase' : 'in this browser'}.`}>Updated {updatedAt?.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}</span>
           <button type="button" className="icon-btn" onClick={reload} disabled={refreshing} aria-label="Refresh data" title="Reload from storage"><RefreshCw size={16} className={refreshing ? 'spin' : ''} /></button>
           <Button className={`ai-toggle ${chatOpen ? 'on' : ''}`} onClick={() => setChatOpen(!chatOpen)} aria-pressed={chatOpen}><Sparkles size={16} />Copilot</Button>
         </header>
